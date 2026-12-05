@@ -1,0 +1,13 @@
+# Paramètres locaux et environnement Python.
+.env
+.venv/
+__pycache__/
+
+# Sources RH et données produites par le POC.
+fichiers_source/
+data/
+
+# Rapports et notebook susceptibles de contenir des données RH.
+*.pbix
+*.ipynb
+.ipynb_checkpoints/

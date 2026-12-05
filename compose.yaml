@@ -1,0 +1,95 @@
+name: poc_recompense_sportive
+
+services:
+  postgres:
+    # Version de PostgreSQL utilisée pour le POC
+    image: postgres:16
+    restart: unless-stopped
+
+    # Lecture des paramètres définis dans le fichier .env
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Renseigne POSTGRES_PASSWORD dans .env}
+
+    # Accès local sur le port 5433.
+    ports:
+      - "127.0.0.1:5433:5432"
+
+    volumes:
+      # Conserver les données entre les redémarrages
+      - postgres_data:/var/lib/postgresql/data
+
+      # Fournir les scripts de création des tables
+      - ./sql:/docker-entrypoint-initdb.d:ro
+
+    # Vérifier que PostgreSQL accepte les connexions
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+  
+  pgadmin:
+    # Nom du conteneur.
+    container_name: p12_pgadmin
+    image: dpage/pgadmin4
+    restart: unless-stopped
+
+    # Compte de connexion à l'interface pgAdmin.
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD}
+
+    # Accès à l'interface Posgres.
+    ports:
+      - "127.0.0.1:${PGADMIN_PORT}:80"
+
+    # Conserver les comptes et les connexions enregistrées.
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+
+    # Attendre que PostgreSQL soit disponible.
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  kestra:
+    build: .
+    image: poc-sport-kestra:2.0.14
+    restart: unless-stopped
+    user: "root"
+    # Le mode local conserve les métadonnées et fichiers dans /app/data.
+    working_dir: /app
+    command: server local
+    stop_grace_period: 6m
+    ports:
+      # pgAdmin garde le port 8080 ; Kestra utilise le port 8082.
+      - "127.0.0.1:${KESTRA_PORT:-8082}:8080"
+    environment:
+      # Connexion au PostgreSQL du réseau Docker, et non au port Windows 5433.
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Renseigner POSTGRES_PASSWORD dans .env}
+      JAVA_OPTS: "-Xms256m -Xmx1536m -XX:ActiveProcessorCount=2"
+      SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
+      GOOGLE_MAPS_API_KEY: ${GOOGLE_MAPS_API_KEY:?Renseigner GOOGLE_MAPS_API_KEY dans .env}
+    volumes:
+      # Les scripts et sources sont lus ; les archives et déclarations sont partagées.
+      - ./pipeline.py:/projet/pipeline.py:ro
+      - ./utils:/projet/utils:ro
+      - ./requetes:/projet/requetes:ro
+      - ./fichiers_source:/projet/fichiers_source:ro
+      - ./data:/projet/data
+      - kestra_data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  pgadmin_data:
+  kestra_data:

@@ -1,0 +1,4 @@
+# Construire seulement avec le fichier des dépendances.
+**
+!Dockerfile
+!requirements.txt

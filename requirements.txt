@@ -1,0 +1,20 @@
+# Manipuler les tableaux RH, sportifs et Gold.
+pandas>=2.2,<3
+
+# Lire les fichiers Excel .xlsx.
+openpyxl>=3.1,<4
+
+# Se connecter à PostgreSQL ; binary évite une compilation locale.
+psycopg[binary]>=3.2,<4
+
+# Charger les paramètres du fichier .env.
+python-dotenv>=1,<2
+
+# Utilisé par utils/trajets.py pour Google Maps, même en mode sans appel.
+requests>=2.32,<3
+
+# Formulaire de déclaration des activités.
+streamlit>=1.40,<2
+
+# Fuseaux horaires, notamment sous Windows.
+tzdata>=2024.1
