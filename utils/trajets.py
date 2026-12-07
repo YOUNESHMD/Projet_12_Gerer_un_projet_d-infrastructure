@@ -48,7 +48,7 @@ def calculer_distance(adresse_domicile, moyen_deplacement):
         "distance_m": None,
         "statut_api": "AUCUN_ITINERAIRE",
     }
-
+    #verification de la validité de la distance
     routes = contenu.get("routes", [])
     if not routes:
         return resultat
@@ -64,7 +64,7 @@ def calculer_distance(adresse_domicile, moyen_deplacement):
     incertain = not geocodage
     for extremite in ("origin", "destination"):
         point = geocodage.get(extremite, {})
-        if point.get("partialMatch") or point.get("geocoderStatus", {}).get("code", 0) != 0:
+        if not point or point.get("partialMatch") or point.get("geocoderStatus", {}).get("code", 0) != 0:
             incertain = True
 
     resultat["distance_m"] = distance
@@ -79,6 +79,7 @@ def controler_distance(moyen_deplacement, resultat_api):
     if mode not in MODES_GOOGLE_MAPS:
         raise ValueError(f"Mode de déplacement inconnu : {mode}")
 
+    # Determination des seuil {"Marche/running" = 15Km} et {"Vélo/Trottinette/Autres" = 25Km}
     seuils = {
         "Marche/running": PARAMETRES_METIER["distance_max_marche_running_m"],
         "Vélo/Trottinette/Autres": PARAMETRES_METIER["distance_max_velo_trottinette_autres_m"],
@@ -87,6 +88,14 @@ def controler_distance(moyen_deplacement, resultat_api):
     controle = {**resultat_api, "seuil_m": seuil, "statut_controle": "A_VERIFIER"}
     distance = controle.get("distance_m")
 
+    # Si le moyen de deplacement est autre que {"Marche/running"} et {"Vélo/Trottinette/Autres"}
+    if seuil is None:
+        controle["statut_controle"] = "MODE_NON_SPORTIF"
+        return controle
+    # controle de la distance du trajet domicile-entreprise n'est pas encore calculée
+    if distance is None:
+        controle["statut_controle"] = "EN_ATTENTE"
+        return controle
     if (
         controle.get("statut_api") != "OK"
         or controle.get("mode_google") != MODES_GOOGLE_MAPS[mode]
@@ -94,9 +103,7 @@ def controler_distance(moyen_deplacement, resultat_api):
         or distance < 0
     ):
         return controle
-    if seuil is None:
-        controle["statut_controle"] = "MODE_NON_SPORTIF"
-    elif distance <= seuil:
+    if distance <= seuil:
         controle["statut_controle"] = "COHERENT"
     return controle
 
@@ -116,6 +123,14 @@ def empreinte_trajet(adresse, mode_google, seuil_m):
     return hashlib.sha256(texte.encode("utf-8")).hexdigest()
 
 
+def seuil_du_mode(mode_google):
+    """Donner la distance maximale pour les deux modes sportifs."""
+    return {
+        "WALK": PARAMETRES_METIER["distance_max_marche_running_m"],
+        "BICYCLE": PARAMETRES_METIER["distance_max_velo_trottinette_autres_m"],
+    }.get(mode_google)
+
+
 def controler_tous_les_trajets(df_salaries, autoriser_appels=False):
 
     """Réutiliser les contrôles enregistrés et traiter les autres si autorisé."""
@@ -125,55 +140,50 @@ def controler_tous_les_trajets(df_salaries, autoriser_appels=False):
     suivis = database.lire_controles_trajets()
     resultats = []
     appels = 0
-    seuils = {
-        "WALK": PARAMETRES_METIER["distance_max_marche_running_m"],
-        "BICYCLE": PARAMETRES_METIER["distance_max_velo_trottinette_autres_m"],
-    }
-
     for salarie in df_salaries.itertuples(index=False):
         identifiant = int(salarie.id_salarie)
         mode = MODES_GOOGLE_MAPS[salarie.moyen_deplacement.strip()]
-        seuil = seuils.get(mode)
+        seuil = seuil_du_mode(mode)
         empreinte = empreinte_trajet(salarie.adresse_domicile, mode, seuil)
         suivi = suivis.get(identifiant)
 
-        # 1. Réutiliser le résultat si les entrées n'ont pas changé.
-        if (
-            suivi
-            and suivi["empreinte_entree"] == empreinte
-            and suivi["statut_controle"] != "EN_ATTENTE"
-            # Les exécutions normales réutilisent le contrôle existant.
-   
-            and (suivi["distance_m"] is not None or not autoriser_appels)
+        meme_trajet = suivi is not None and suivi["empreinte_entree"] == empreinte
+        if meme_trajet and (
+            (seuil is None and suivi["statut_controle"] == "MODE_NON_SPORTIF")
+            or (seuil is not None and suivi["distance_m"] is not None
+                and suivi["statut_controle"] in ("COHERENT", "A_VERIFIER"))
         ):
             resultats.append({**suivi, "origine_resultat": "REUTILISE"})
             continue
 
-        # 2. Mettre en attente un contrôle absent ou devenu obsolète.
-        if not suivi or suivi["empreinte_entree"] != empreinte:
+        # Un mode non sportif ne donne pas droit à la prime, même sans distance.
+        # Un trajet sportif modifié perd son ancienne distance et reste à contrôler.
+        if not meme_trajet or suivi["statut_controle"] != "EN_ATTENTE" or seuil is None:
             suivi = database.enregistrer_controle_trajet({
-                "id_salarie": identifiant,
-                "empreinte_entree": empreinte,
-                "mode_google": mode,
-                "seuil_m": seuil,
-                "statut_api": "NON_APPELE",
-                "statut_controle": "EN_ATTENTE",
-                "date_controle": None,
-                "distance_m": None,
+                "id_salarie": identifiant, "empreinte_entree": empreinte,
+                "mode_google": mode, "seuil_m": seuil,
+                "statut_api": "NON_REQUIS" if seuil is None else "NON_APPELE",
+                "statut_controle": "MODE_NON_SPORTIF" if seuil is None else "EN_ATTENTE",
+                "date_controle": pd.Timestamp.now(tz="UTC").to_pydatetime() if seuil is None else None,
+                "distance_m": suivi["distance_m"] if meme_trajet and seuil is None else None,
             })
+        if seuil is None:
+            resultats.append({**suivi, "origine_resultat": "NON_SPORTIF"})
+            continue
 
         origine = "EN_ATTENTE"
         if autoriser_appels:
             try:
 
-             # Espacer les nouvelles demandes ; les résultats réutilisés ne patientent pas.
+                # Espacer les demandes envoyées à Google.
                 if appels > 0:
                     sleep(3)
                 appels += 1
                 api = calculer_distance(salarie.adresse_domicile, salarie.moyen_deplacement)
-            except requests.exceptions.RequestException as erreur:
+            except requests.RequestException as erreur:
                 # Suspendre les appels suivants ; conserver les autres en attente.
-                print("Appels arrêtés :", erreur)
+                code = erreur.response.status_code if erreur.response is not None else "réseau"
+                print(f"Appels Google suspendus ({code}).")
                 autoriser_appels = False
             else:
                 # 3. Contrôler et sauvegarder immédiatement ce résultat.
@@ -193,3 +203,25 @@ def controler_tous_les_trajets(df_salaries, autoriser_appels=False):
     print("Appels Google effectués :", appels)
     return pd.DataFrame(resultats)
 
+
+
+def controles_historiques(salaries, annee):
+    """Réévaluer les distances de l’année. Une nouvelle adresse attend son propre justificatif."""
+    historiques = database.lire_trajets_annuels(annee)
+    resultats = []
+    for salarie in salaries.itertuples(index=False):
+        moyen = salarie.moyen_deplacement.strip()
+        mode = MODES_GOOGLE_MAPS[moyen]
+        seuil = seuil_du_mode(mode)
+        ancien = historiques.get(int(salarie.id_salarie))
+        api = dict(mode_google=mode, distance_m=None, statut_api="NON_APPELE")
+        if ancien:
+            # Comparer avec l’ancien seuil pour réutiliser la distance si seul le seuil change.
+            empreinte = empreinte_trajet(salarie.adresse_domicile, mode, ancien["seuil_m"])
+            if ancien["empreinte_entree"] == empreinte:
+                api.update(distance_m=ancien["distance_m"], statut_api=ancien["statut_api"])
+        controle = controler_distance(moyen, api)
+        controle.update(id_salarie=int(salarie.id_salarie),
+                        empreinte_entree=empreinte_trajet(salarie.adresse_domicile, mode, seuil))
+        resultats.append(controle)
+    return pd.DataFrame(resultats)

@@ -1,13 +1,17 @@
-# utils/data_processing.py
+"""Préparer les sources RH et sportives du POC."""
+
+import pandas as pd
 
 
 def preparer_salaries(df_donnees_rh, df_donnees_sportives):
     """Rapprocher les informations RH et les sports déclarés."""
 
-    # Vérifier la présence des identifiants dans les deux sources.
-    for donnees in (df_donnees_rh, df_donnees_sportives):
-        if donnees["ID salarié"].isna().any():
+    # Refuser un lot incomplet avant de publier les avantages.
+    for tableau in (df_donnees_rh, df_donnees_sportives):
+        if "ID salarié" not in tableau or tableau["ID salarié"].replace("", None).isna().any():
             raise ValueError("Un identifiant salarié est manquant.")
+        if tableau["ID salarié"].duplicated().any():
+            raise ValueError("Un identifiant salarié apparaît plusieurs fois dans le fichier.")
 
     # Conserver tous les salariés RH et ajouter leur sport déclaré.
     # La validation bloque la jointure si un identifiant est dupliqué.
@@ -21,7 +25,7 @@ def preparer_salaries(df_donnees_rh, df_donnees_sportives):
     # Nettoyer les libellés et convertir les cellules vides en valeurs manquantes.
     df_salaries["Pratique d'un sport"] = (
         df_salaries["Pratique d'un sport"]
-        .str.strip()
+        .astype("string").str.strip()
         .replace({"": None, "Runing": "Running"})
     )
 
@@ -44,5 +48,11 @@ def preparer_salaries(df_donnees_rh, df_donnees_sportives):
         errors="raise",
     )
 
+    obligatoires = df_salaries.drop(columns="sport_declare")
+    if obligatoires.replace(r"^\s*$", None, regex=True).isna().any().any():
+        raise ValueError("Une information RH obligatoire est manquante.")
+    df_salaries["salaire_brut"] = pd.to_numeric(df_salaries["salaire_brut"], errors="raise")
+    if not df_salaries["salaire_brut"].between(0, 9_999_999_999.99).all():
+        raise ValueError("Salaire brut invalide dans le fichier RH.")
     # Renvoyer le référentiel préparé.
     return df_salaries

@@ -6,7 +6,7 @@ WITH modifications AS (
         type,
         distance_m,
         date_fin,
-        commentaire
+        commentaire, origine_activite
     )
     SELECT
         BTRIM(a.donnees ->> 'id_activite'),
@@ -17,7 +17,8 @@ WITH modifications AS (
             BTRIM(a.donnees ->> 'distance_m'), ''
         )::NUMERIC(12, 2),
         (a.donnees ->> 'date_fin')::TIMESTAMPTZ,
-        NULLIF(BTRIM(a.donnees ->> 'commentaire'), '')
+        NULLIF(BTRIM(a.donnees ->> 'commentaire'), ''),
+        %(origine)s
     FROM bronze.activites_bruts AS a
     WHERE a.id_lot = %(id_lot)s
 
@@ -29,7 +30,9 @@ WITH modifications AS (
         date_fin = EXCLUDED.date_fin,
         commentaire = EXCLUDED.commentaire
 
-    WHERE ROW(actuel.*) IS DISTINCT FROM ROW(EXCLUDED.*)
+    WHERE (actuel.id_salarie, actuel.date_debut, actuel.type, actuel.distance_m, actuel.date_fin, actuel.commentaire)
+       IS DISTINCT FROM
+          (EXCLUDED.id_salarie, EXCLUDED.date_debut, EXCLUDED.type, EXCLUDED.distance_m, EXCLUDED.date_fin, EXCLUDED.commentaire)
 
     -- Renvoyer une ligne pour chaque activité réellement modifiée.
     RETURNING 1

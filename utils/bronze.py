@@ -192,6 +192,7 @@ def enregistrer_lot_bronze(metadata):
         "source": source,
         "id_lot": id_lot,
         "nouveau_lot": nouveau_lot,
+        "nombre_lignes": len(lignes),
         "lignes_inserees": len(lignes) if nouveau_lot else 0,
     }
 

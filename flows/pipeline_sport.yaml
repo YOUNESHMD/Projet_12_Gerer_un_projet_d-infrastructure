@@ -1,7 +1,7 @@
 id: poc_recompense_sportive
 namespace: projet12.sport
 
-# relancer le workflow en cas de tache en erreur
+# Relancer le workflow en cas d’échec.
 retry:
   type: constant
   interval: PT2M
@@ -32,24 +32,13 @@ tasks:
       - |
         set -eu
         cd /projet
+        export POC_EXECUTION_KESTRA="{{ execution.id }}"
         /opt/poc-venv/bin/python pipeline.py \
           --rh fichiers_source/*RH.xlsx \
           --sports fichiers_source/*[sS]port*.xlsx \
           --annee "{{ inputs.annee }}"
-          --appels-google
 
-  # Deuxième tâche : vérifier les activités déjà chargées dans PostgreSQL.
-  - id: verifier_coherence_activites
-    type: io.kestra.plugin.scripts.shell.Commands
-    taskRunner:
-      type: io.kestra.plugin.core.runner.Process
-    commands:
-      - |
-        set -eu
-        cd /projet
-        /opt/poc-venv/bin/python -m utils.qualite
-
-  # Troisième tâche : notifier uniquement les activités saisies dans Streamlit.
+  # Annoncer les nouvelles activités après la publication de Gold.
   - id: annoncer_nouvelles_activites
     type: io.kestra.plugin.scripts.shell.Commands
     taskRunner:

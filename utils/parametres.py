@@ -1,7 +1,11 @@
 # Règles des avantages : elles pourront évoluer sans modifier
 # fonctions qui réalisent les calculs.
 PARAMETRES_METIER = {
-    "taux_prime_sportive": 0.07,
+    "taux_prime_sportive": 0.05,
+    # Hypothèse de valorisation du POC, en jours travaillés par an.
+    "jours_travailles_annuels": 218,
+    # Année des fichiers RH et sport utilisés par le cycle planifié.
+    "annee_sources": 2026,
     "minimum_activites_annuelles": 15,
     "jours_bien_etre": 5,
     "distance_max_marche_running_m": 15_000,

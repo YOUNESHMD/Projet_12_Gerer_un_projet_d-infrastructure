@@ -1,45 +1,80 @@
-# Récompense sportive — POC de pipeline de données
+# Gestion d’un projet d’infrastructure – POC récompense sportive
 
-Ce projet 12 du parcours Data Engineer OpenClassrooms est un **POC de traitement des données RH et sportives**. Il permet de contrôler la cohérence des trajets domicile–entreprise, de calculer les primes sportives et les journées bien-être, puis de restituer les résultats dans Power BI.
+## Contexte et objectif
 
-Le pipeline est exécuté par **Kestra**. Les données sont stockées dans **PostgreSQL** selon une organisation Bronze, Silver et Gold. Une application **Streamlit** permet de saisir de nouvelles activités sportives.
+Sport Data Solution développe des solutions de suivi et d'analyse de la performance sportive pour les sportifs amateurs et semi-professionnels. Ce projet teste un dispositif de récompense pour ses salariés.
 
-## Démarrer en local
+Le POC doit intégrer les données RH et sportives, vérifier leur cohérence, calculer les avantages, suivre les exécutions du pipeline et présenter les résultats dans Power BI. Il permet aussi de déclarer une nouvelle activité dans Streamlit et de l'annoncer sur Slack.
 
-Les commandes suivantes s’exécutent dans **PowerShell**, depuis la racine du projet, au même niveau que `compose.yaml` et `pipeline.py`.
+## Architecture
 
-### 1. Préparer l’environnement Python
-
-La version utilisée pour le POC est **Python 3.11**.
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
+```mermaid
+flowchart TD
+    F["Fichiers RH et sportifs"] --> B["Bronze : fichiers archivés et lots"]
+    S["Streamlit : nouvelles activités"] --> B
+    B --> SI["Silver : salariés, activités et trajets"]
+    SI --> Q{"Contrôles qualité"}
+    Q -- "Anomalie" --> M["Monitoring et échec Kestra"]
+    Q -- "Valide" --> G["Gold : primes et journées par année"]
+    G --> BI["Power BI"]
+    G --> SL["File d'envoi Slack"]
 ```
 
-`requirements.txt` contient notamment les bibliothèques nécessaires pour lire les fichiers Excel, traiter les données, accéder à PostgreSQL et lancer Streamlit.
+Docker Compose démarre PostgreSQL 16, pgAdmin et Kestra. Kestra lance le traitement toutes les deux minutes : une tâche exécute `pipeline.py`, puis une tâche envoie les nouvelles annonces Slack. Le contrôle qualité se déroule **dans le pipeline, avant Gold**. Kestra affiche les statuts et les journaux ; PostgreSQL conserve également un historique des exécutions et des contrôles.
 
-### 2. Configurer les paramètres
+## Règles du POC
 
-Créer un fichier `.env` à la racine du projet et renseigner les paramètres utilisés par `compose.yaml` :
+| Avantage ou contrôle | Règle |
+| --- | --- |
+| Prime sportive | 5 % du salaire brut annuel pour un trajet sportif déclaré et jugé cohérent. |
+| Marche et course | Distance domicile–entreprise de 15 km au maximum. |
+| Vélo, trottinette et autres | Distance domicile–entreprise de 25 km au maximum. |
+| Journées bien-être | 5 jours à partir de 15 activités physiques dans l'année civile. |
+| Trajet sans distance confirmée | Statut `EN_ATTENTE` et prime inconnue (`NULL`). |
+| Journées valorisées | Salaire brut annuel ÷ 218 × nombre de jours accordés. |
 
-```dotenv
-POSTGRES_DB=recompense_sportive
-POSTGRES_USER=poc_user
-POSTGRES_PASSWORD=remplacer_par_un_mot_de_passe
+Les **218 jours** sont une hypothèse illustrative pour estimer l'impact économique des journées bien-être. Leur valorisation ne correspond pas nécessairement à une dépense salariale supplémentaire. Les paramètres sont regroupés dans `utils/parametres.py`.
 
-PGADMIN_DEFAULT_EMAIL=remplacer_par_un_email
-PGADMIN_DEFAULT_PASSWORD=remplacer_par_un_mot_de_passe
-PGADMIN_PORT=8080
+## Structure du projet
 
-KESTRA_PORT=8082
-SLACK_WEBHOOK_URL=
-```
+| Élément | Rôle |
+| --- | --- |
+| `compose.yaml`, `Dockerfile` | Démarrage de PostgreSQL, pgAdmin et Kestra. |
+| `sql/00_schemas.sql` à `sql/06_monitoring.sql` | Création initiale des schémas, tables et vues. |
+| `pipeline.py` | Collecte, préparation, contrôle et calcul des résultats. |
+| `utils/` | Fonctions de traitement, simulation, trajets, qualité, monitoring et Slack. |
+| `requetes/` | Requêtes SQL utilisées par les fonctions Python. |
+| `flows/pipeline_sport.yaml` | Définition du workflow Kestra. |
+| `app_activites.py` | Formulaire local de déclaration d'une activité. |
+| `tests/` | Tests des principales règles avec des données fictives. |
+| `sql/administration/lecture_bi.sql` | Rôle facultatif en lecture seule pour les vues Gold. |
 
-Le webhook Slack peut être renseigné pour tester l’envoi des messages. Garder `.env` en local : il ne doit pas être publié avec les données RH ou les clés API.
+Les fichiers RH, les activités générées et le `.env` restent locaux et sont exclus de Git. Le rapport Power BI et le support PDF sont des livrables transmis séparément.
 
-### 3. Démarrer PostgreSQL, pgAdmin et Kestra
+## 1. Partir d'un projet neuf
+
+Les commandes suivantes s'exécutent dans **PowerShell, à la racine du projet récupéré sur GitHub**. Aucune base PostgreSQL n'est à créer manuellement.
+
+1. Installer Python 3.11, Docker Desktop et Docker Compose. Démarrer Docker Desktop.
+2. Créer le dossier local `fichiers_source/` et y placer **les deux fichiers Excel RH et sportifs** remis pour le POC. Ils ne sont pas inclus dans le dépôt GitHub car le fichier RH contient des données personnelles.
+
+   ```powershell
+   New-Item -ItemType Directory -Force .\fichiers_source
+   ```
+
+   Le flow recherche un fichier `*RH.xlsx` et un fichier `*[sS]port*.xlsx`. Si les noms ne correspondent pas, adapter les motifs dans `flows/pipeline_sport.yaml`.
+
+3. Créer le fichier `.env` à partir de l'exemple fourni :
+
+   ```powershell
+   Copy-Item .env.example .env
+   ```
+
+4. Dans `.env`, renseigner `POSTGRES_DB=recompense_sportive`, `POSTGRES_USER=poc_user`, un `POSTGRES_PASSWORD`, un `PGADMIN_DEFAULT_EMAIL` et un `PGADMIN_DEFAULT_PASSWORD`. Conserver `POSTGRES_HOST=127.0.0.1` et `POSTGRES_PORT=5433` pour les scripts exécutés sur Windows. Les variables `GOOGLE_MAPS_API_KEY` et `SLACK_WEBHOOK_URL` peuvent rester vides au démarrage.
+
+Les ports sont **5433** pour PostgreSQL sur Windows, **8080** pour pgAdmin et **8082** pour Kestra. Le fichier `.env` ne doit pas être publié.
+
+## 2. Créer automatiquement PostgreSQL et les tables
 
 ```powershell
 docker compose config --services
@@ -47,118 +82,103 @@ docker compose up -d --build
 docker compose ps
 ```
 
-La première commande vérifie la configuration Compose. La deuxième construit l’image Kestra et démarre les services. La troisième affiche l’état des conteneurs.
+Ce **premier démarrage** crée un volume PostgreSQL neuf. L'image PostgreSQL crée automatiquement la base `recompense_sportive` et le compte `poc_user` à partir du `.env`. Elle exécute ensuite les fichiers SQL de `sql/` dans l'ordre `00` à `06` pour créer Bronze, Silver, Gold, les vues Power BI et les tables de monitoring. Aucune commande SQL manuelle n'est nécessaire pour cette installation neuve.
 
-| Service | Accès local |
-| --- | --- |
-| PostgreSQL | `localhost:5433` |
-| pgAdmin | `http://localhost:8080` si `PGADMIN_PORT=8080` |
-| Kestra | `http://localhost:8082` si `KESTRA_PORT=8082` |
+Vérifier que PostgreSQL est indiqué **healthy** dans `docker compose ps`. Les tables sont encore vides : Kestra les remplira lors du premier passage du pipeline.
 
-**Au premier démarrage avec un volume PostgreSQL vide**, les fichiers du dossier `sql` créent les schémas, les tables et la vue BI. Les données restent conservées dans le volume `postgres_data` lors des démarrages suivants. Les scripts d’initialisation SQL ne sont alors pas rejoués.
+Dans pgAdmin (`http://127.0.0.1:8080`), créer une connexion vers le serveur `postgres`, port `5432`, avec les identifiants PostgreSQL du `.env`. Depuis PowerShell et Power BI Desktop, PostgreSQL est accessible sur `127.0.0.1:5433`.
 
-### 4. Importer et lancer le workflow Kestra
+**Après ce premier démarrage**, le volume conserve la base et ses données. Un nouveau `docker compose up` ne recrée pas la base et ne rejoue pas les fichiers SQL. Ne pas utiliser `docker compose down -v` pour simplement redémarrer : cette option supprimerait les volumes du projet.
 
-Le workflow est défini dans `flows/pipeline_sport.yaml`. L’importer dans l’interface Kestra, ou mettre à jour le flow existant après une modification du fichier local.
+## 3. Lancer le workflow Kestra
 
-Le flow exécute trois tâches dans cet ordre :
+1. Ouvrir `http://127.0.0.1:8082`.
+2. Importer ou mettre à jour le flow contenu dans `flows/pipeline_sport.yaml`.
+3. Lancer une exécution manuelle. La première tâche charge les fichiers Excel, crée l'historique simulé des 12 derniers mois si son fichier n'existe pas, puis peuple Bronze, Silver et Gold. La seconde tâche traite les annonces Slack. Vérifier que `charger_bronze_silver_gold` et `annoncer_nouvelles_activites` se terminent correctement.
+4. Activer ensuite le déclencheur planifié pour la démonstration. Il est réglé à **une exécution toutes les deux minutes** ; la concurrence est limitée à une exécution du flow à la fois et une relance est configurée en cas d'échec.
 
-1. Charger les sources et calculer les résultats Bronze, Silver et Gold avec `pipeline.py`.
-2. Vérifier la cohérence des activités avec `utils.qualite`.
-3. Annoncer les nouvelles activités avec `utils.slack`.
+Le flow n'utilise pas `--appels-google`. **Sur une installation neuve sans appels Google**, les trajets sportifs n'ont pas encore de distance vérifiée : ils restent `EN_ATTENTE` et leur prime est inconnue. Les trajets non sportifs ont une prime de 0. Pour compléter les distances, il faut une clé et un quota Google Maps disponibles, puis demander ponctuellement les appels avec l'option `--appels-google` lors d'une exécution manuelle du pipeline.
 
-L’entrée `annee` vaut **2026** par défaut. Le déclencheur planifié lance le flow **toutes les 2 minutes**, dans le fuseau `Europe/Paris`, pour faciliter la démonstration. En cas d’échec, la configuration prévoit au maximum **3 tentatives au total**, espacées de 2 minutes.
+## 4. Déclarer une activité et vérifier son traitement
 
-Désactiver le déclencheur planifié dans Kestra après la démonstration si ces exécutions régulières ne sont plus nécessaires.
-
-### 5. Saisir une nouvelle activité
-
-Dans un autre terminal PowerShell, avec l’environnement virtuel activé :
+Créer l'environnement Python local si nécessaire, installer les dépendances, puis démarrer Streamlit :
 
 ```powershell
-python -m streamlit run app_activites.py
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m streamlit run app_activites.py
 ```
 
-L’application permet d’enregistrer une nouvelle déclaration. Le pipeline lit automatiquement les fichiers JSON du dossier `data/saisie` lors de sa prochaine exécution.
+Ouvrir l'adresse locale affichée par Streamlit. Le formulaire doit proposer les salariés déjà chargés par le premier passage du pipeline. Une déclaration crée un fichier JSON dans `data/saisie/` avec les sept champs attendus : identifiant, salarié, début, type, distance éventuellement vide, fin et commentaire éventuellement vide.
 
-Pour observer le traitement sans attendre le déclenchement planifié, lancer le flow manuellement dans Kestra.
+Au passage suivant, Kestra archive ce fichier dans Bronze, l'intègre dans Silver, vérifie les activités, recalcule Gold et place l'annonce dans la file Slack. Si `SLACK_WEBHOOK_URL` est renseigné dans `.env` **et transmis au conteneur Kestra**, la deuxième tâche publie les messages, y compris le commentaire lorsqu'il existe. Elle traite jusqu'à dix annonces par passage. Les activités déjà envoyées sont mémorisées pour éviter leur renvoi lors des cycles suivants.
 
-### 6. Actualiser le rapport Power BI
+## 5. Consulter les résultats et le monitoring
 
-Le rapport utilise la vue PostgreSQL `gold.v_bilan_2026`. Après une nouvelle exécution du pipeline, ouvrir le rapport Power BI Desktop et cliquer sur **Accueil → Actualiser** pour recharger les données importées.
+Quelques requêtes à lancer dans pgAdmin sur la base `recompense_sportive` :
 
-Le tableau de bord présente notamment les salariés, les activités, les journées bien-être, les primes sportives connues et les informations disponibles sur les trajets.
+```sql
+-- Dernières exécutions, y compris celles en échec.
+SELECT date_debut, annee, statut, etape, lignes_lues, lignes_bronze, lignes_silver
+FROM monitoring.executions
+ORDER BY date_debut DESC
+LIMIT 10;
 
-## Circulation des données
+-- Nombre d'anomalies par contrôle.
+SELECT date_controle, nom_controle, lignes_controlees, nombre_anomalies, statut
+FROM monitoring.controles_qualite
+ORDER BY id_controle DESC
+LIMIT 20;
 
-```mermaid
-flowchart TD
-    K["Kestra : orchestration"] --> P["Pipeline Python"]
-    F["Fichiers RH et sportifs"] --> P
-    A["Streamlit : nouvelles activités"] --> J["JSON dans data/saisie"]
-    J --> P
-    P --> B["Bronze : sources conservées"]
-    B --> S["Silver : données préparées"]
-    S --> G["Gold : primes et journées"]
-    G --> BI["Power BI"]
-    S --> Q["Contrôle de cohérence"]
-    Q --> SL["Annonce des nouvelles activités sur Slack"]
+-- Vue Gold utilisable par Power BI.
+SELECT annee, COUNT(*) AS salaries, SUM(jours_bien_etre) AS jours,
+       SUM(prime_sportive) AS primes_connues,
+       SUM(cout_estime_jours_bien_etre) AS cout_estime_jours,
+       SUM(impact_economique_connu) AS impact_economique_connu
+FROM gold.v_bilan_annuel
+GROUP BY annee ORDER BY annee;
 ```
 
-- **Bronze** conserve les versions reçues des fichiers et des déclarations.
-- **Silver** contient les salariés, les activités préparées et les contrôles de trajets.
-- **Gold** contient les résultats calculés pour les indicateurs métier.
-- **Kestra** lance les tâches, affiche leurs journaux et permet de suivre les échecs.
+Les vérifications portent notamment sur les dates, les distances négatives, les salariés inconnus et les activités avant l'embauche. Une anomalie enregistrée bloque la publication Gold. Les primes et les jours d'une année sont publiés ensemble dans une transaction : le bilan précédent reste visible si cette publication échoue.
 
-## Calculs métier
+## 6. Recalculer une année
 
-| Résultat | Règle utilisée |
-| --- | --- |
-| Prime sportive | 5 % du salaire brut annuel pour un trajet sportif déclaré et jugé cohérent. |
-| Journées bien-être | 5 jours si le salarié compte au moins 15 activités dans l’année civile étudiée. |
-| Contrôle d’un trajet à pied ou en course | Distance maximale de 15 km. |
-| Contrôle d’un trajet à vélo, en trottinette ou autre mode sportif | Distance maximale de 25 km. |
+Les lots RH et sportifs utilisés sont associés à l'année dans `gold.sources_annuelles`. Pour recalculer 2026 à partir de ses lots enregistrés :
 
-Les paramètres métier sont regroupés dans `utils/parametres.py`.
+```powershell
+.\.venv\Scripts\python.exe .\pipeline.py --annee 2026 --rejouer
+```
 
-L’historique sportif initial est simulé **une seule fois**, puis son fichier est réutilisé. Les nouvelles activités saisies dans Streamlit sont lues séparément : elles peuvent ainsi être ajoutées sans recréer l’historique à chaque lancement de Kestra.
+Une modification temporaire du taux peut être montrée, puis annulée :
 
-Les appels à Google Maps ne sont **pas activés par le flow planifié**. Ils peuvent être demandés lors d’un lancement manuel du pipeline avec l’option `--appels-google`, lorsque la configuration API le permet.
+```powershell
+.\.venv\Scripts\python.exe .\pipeline.py --annee 2026 --rejouer --taux-prime 0.07
+.\.venv\Scripts\python.exe .\pipeline.py --annee 2026 --rejouer --taux-prime 0.05
+```
 
-## Fichiers principaux
+Pendant cette démonstration, suspendre le déclencheur Kestra : un cycle planifié peut recalculer 2026 au taux du fichier de paramètres (5 %). Le rejeu actualise l'année demandée sans effacer les autres années et n'envoie pas de nouvelles annonces Slack.
 
-| Fichier ou dossier | Rôle |
-| --- | --- |
-| `compose.yaml` | Démarrage de PostgreSQL, pgAdmin et Kestra. |
-| `Dockerfile` | Construction de l’image utilisée par Kestra. |
-| `flows/pipeline_sport.yaml` | Ordre des tâches, planification et relances du workflow. |
-| `pipeline.py` | Collecte des sources, chargement des données et calcul des résultats. |
-| `app_activites.py` | Formulaire Streamlit de déclaration d’une activité. |
-| `utils/` | Préparation, simulation, accès à la base, contrôles et notifications. |
-| `requetes/` | Requêtes SQL utilisées par les traitements Python. |
-| `sql/00_schemas.sql` | Création des schémas Bronze, Silver et Gold. |
-| `sql/01_bronze.sql` | Création des tables de conservation des sources. |
-| `sql/02_silver.sql` | Création des tables des salariés, activités et trajets. |
-| `sql/03_gold.sql` | Création des tables de résultats métier. |
-| `sql/04_gold_bi.sql` | Création de la vue utilisée par Power BI. |
-| `sql/05_slack.sql` | Création de la table liée au suivi des annonces Slack. |
+Pour calculer une **autre année**, il faut disposer des fichiers RH et sportifs correspondant à cette période et les fournir ensemble avec `--rejouer --rh <fichier> --sports <fichier> --annee <année>`. Sans données RH historiques ou distance vérifiée pour la période, le résultat ne peut pas être reconstitué fidèlement ; une prime sans justification de trajet reste en attente.
 
-## Vérifier une exécution
+## 7. Actualiser Power BI
 
-Dans Kestra, ouvrir une exécution du flow et vérifier que les trois tâches se terminent correctement. Les journaux du pipeline indiquent notamment :
+Les deux vues sont créées automatiquement au premier démarrage. `gold.v_bilan_2026` alimente la page « Synthèse 2026 ». `gold.v_bilan_annuel` permet de choisir l'année et contient le coût estimé des journées ainsi que l'impact économique connu. Une vue SQL organise les données ; elle n'accorde pas de droits d'accès. Le rôle facultatif de `sql/administration/lecture_bi.sql` ne s'applique que s'il est exécuté et attribué à un compte Power BI.
 
-- le nombre de nouvelles lignes chargées en Bronze et Silver ;
-- si l’historique initial a été créé ou réutilisé ;
-- les résultats des contrôles de trajets ;
-- le nombre de salariés chargés dans Gold ;
-- le nombre de salariés éligibles et de journées accordées.
+Vérifier la connexion PostgreSQL avec Power Bi(`127.0.0.1:5433`), cliquer sur **Accueil → Actualiser**, contrôler les chiffres puis enregistrer le rapport.
+## 8. Lancer les tests automatisés
 
-Une seconde exécution avec les mêmes fichiers doit réutiliser l’historique initial et éviter de recharger les mêmes activités comme de nouvelles déclarations.
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+
+.\.venv\Scripts\python.exe -m pytest -v .\tests
+```
+
+Les tests emploient des salariés et des activités fictifs pour vérifier les seuils de trajet, le taux de 5 %, la limite de 15 activités et une prime inconnue lorsque la distance manque. Ils ne lancent ni Docker, ni Kestra, ni une publication Slack. Vérifier séparément le passage complet du flow pendant la démonstration.
 
 ## Limites du POC
 
-Certaines distances domicile–entreprise ne sont pas disponibles, notamment après des réponses de limitation de l’API Google Maps. **Une distance absente ne permet pas de conclure que le trajet respecte le seuil.**
-
-Tant que certains contrôles de trajets restent à vérifier, le montant présenté dans Power BI correspond aux **primes sportives connues**. Il ne représente pas nécessairement le coût définitif de toutes les primes.
-
-Le rapport Power BI utilise des données importées : une exécution de Kestra met à jour PostgreSQL, puis une **actualisation dans Power BI Desktop** est nécessaire pour voir les nouveaux résultats.
+- Les appels à Google Maps sont facultatifs. Une réponse HTTP 429 arrête les appels restants du cycle ; les trajets non vérifiés restent en attente. Un appel manuel peut être déclenché avec `--appels-google` si la clé et le quota le permettent.
+- Le formulaire Streamlit local ne vérifie pas l'identité du salarié qui déclare une activité. Une utilisation réelle demanderait une authentification, des droits séparés et une protection renforcée des données RH.
+- Un message Slack accepté mais non enregistré comme envoyé à cause d'une panne peut exceptionnellement être publié deux fois lors de la reprise.
+- La date de simulation initiale est fixe pour rendre le jeu de données reproductible. Les nouvelles activités saisies ensuite sont intégrées séparément.
+- L'archive des fichiers RH permet de choisir un lot annuel, mais ne reconstitue pas chaque changement d'adresse ou de salaire à une date passée. Une historisation RH plus détaillée serait nécessaire pour cela.

@@ -1,4 +1,4 @@
-"""Envoyer sur Slack les nouvelles activités saisies dans Streamlit."""
+"""Envoyer sur Slack les nouvelles activités validées par le pipeline."""
 
 import os
 from time import sleep
@@ -17,37 +17,37 @@ def envoyer_nouvelles_activites():
 
         webhook = os.getenv("SLACK_WEBHOOK_URL")
         if not webhook:
-            raise ValueError("SLACK_WEBHOOK_URL absent : configurer le webhook Slack.")
+            print("Slack désactivé. Les notifications restent en attente.")
+            return 0
 
         with connexion.cursor() as curseur:
-            # recuperer les activités saisies et qui ne sont pas dans la table des messages envoyés "slack_envoyés"
+            # Deux lancements concurrents ne doivent pas envoyer le même message.
+            curseur.execute("SELECT pg_try_advisory_lock(1202602)")
+            if not curseur.fetchone()[0]:
+                print("Un autre envoi Slack est en cours.")
+                return 0
+            # Seules les activités validées sont placées dans la file au moment de publier Gold.
             curseur.execute("""
-                SELECT a.id_activite, s.prenom, s.nom, a.type,
-                       a.distance_m, a.date_debut, a.date_fin, a.commentaire
-                FROM silver.activites AS a
-                JOIN silver.salaries AS s ON s.id_salarie = a.id_salarie
-                WHERE a.id_activite LIKE 'saisie-%'
-                  AND NOT EXISTS (
-                      SELECT 1 FROM public.slack_envoyes AS e
-                      WHERE e.id_activite = a.id_activite
-                  )
-                ORDER BY a.date_debut, a.id_activite
-                LIMIT 10;
+                SELECT q.id_activite, q.prenom, q.type, q.distance_m,
+                       q.date_debut, q.date_fin, a.commentaire
+                FROM public.slack_a_envoyer AS q
+                JOIN silver.activites AS a ON a.id_activite = q.id_activite
+                ORDER BY q.date_debut, q.id_activite LIMIT 10
             """)
 
             activites = curseur.fetchall()
 
             for numero, activite in enumerate(activites):
-                # recuperation des colonnes des activités retournées par la requete de recuperation dans la table activité
-                identifiant, prenom, nom, sport, distance, debut, fin, commentaire = activite
+                # Lire aussi le commentaire saisi avec l'activité, s'il existe.
+                identifiant, prenom, sport, distance, debut, fin, commentaire = activite
                 minutes = int((fin - debut).total_seconds() // 60)
-                message = f"Bravo {prenom} {nom} ! {sport} : {minutes} min"
+                message = f"Bravo {prenom} ! {sport} : {minutes} min"
                 if distance is not None:
                     km = f"{distance / 1000:.1f}".replace(".", ",")
                     message += f", {km} km"
                 message += ". 🏅"
-                if commentaire:
-                    message += f"\n💬 {commentaire[:200]}"
+                if commentaire and commentaire.strip():
+                    message += f"\n« {commentaire.strip()} »"
                 # Neutraliser les mentions involontaires et les balises Slack.
                 message = message.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("@", "＠")
 
@@ -63,14 +63,16 @@ def envoyer_nouvelles_activites():
                 if reponse.status_code != 200 or reponse.text.strip() != "ok":
                     raise RuntimeError(f"Slack a refusé le message (HTTP {reponse.status_code}).")
 
-                # stocker l'activité publié dans la table public.slack.
+                # Mémoriser le succès et retirer le message de la file dans la même transaction.
                 curseur.execute(
                     "INSERT INTO public.slack_envoyes (id_activite) VALUES (%s) ON CONFLICT DO NOTHING;",
                     (identifiant,),
                 )
+                curseur.execute("DELETE FROM public.slack_a_envoyer WHERE id_activite=%s", (identifiant,))
                 connexion.commit()
 
     print(f"Messages Slack envoyés : {len(activites)}")
+    return len(activites)
 
 
 if __name__ == "__main__":

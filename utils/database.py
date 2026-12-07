@@ -63,7 +63,7 @@ def lire_salaries_pour_simulation():
     )
 
 
-def charger_activites(id_lot):
+def charger_activites(id_lot, origine="historique", id_execution=None):
     """Contrôler un lot Bronze et charger ses activités dans Silver."""
 
     requete = (RACINE_PROJET / "requetes" / "upsert_activites.sql").read_text(
@@ -80,28 +80,22 @@ def charger_activites(id_lot):
             if lot is None or lot[0] != "activites":
                 raise ValueError("Le lot doit provenir de la source activites.")
 
-            # Vérifier le volume, les salariés et les dates du lot.
-            curseur.execute("""
-                SELECT COUNT(*), COUNT(*) FILTER (
-                    WHERE s.id_salarie IS NULL
-                    OR ((a.donnees ->> 'date_debut')::TIMESTAMPTZ
-                        AT TIME ZONE 'Europe/Paris')::DATE < s.date_embauche
-                    OR (a.donnees ->> 'date_fin')::TIMESTAMPTZ > CURRENT_TIMESTAMP
-                )
-                FROM bronze.activites_bruts AS a
-                LEFT JOIN silver.salaries AS s
-                    ON s.id_salarie = (a.donnees ->> 'id_salarie')::INTEGER
-                WHERE a.id_lot = %s;
-            """, (id_lot,))
+            # Refuser le lot entier si une ligne est incohérente. Le détail reste dans le suivi.
+            from utils.monitoring import enregistrer_controles
 
-            nombre_lignes, anomalies = curseur.fetchone()
-            if nombre_lignes != lot[1]:
-                raise ValueError("Le nombre de lignes ne correspond pas au lot.")
-            if anomalies:
-                raise ValueError(f"{anomalies} activité(s) avec un salarié ou une date à vérifier.")
+            verification = (RACINE_PROJET / "requetes" / "controle_lot_activites.sql").read_text(encoding="utf-8")
+            with connexion.cursor(row_factory=dict_row) as lecture:
+                lecture.execute(verification, {"id_lot": id_lot})
+                anomalies = lecture.fetchone()
+            total = anomalies.pop("total")
+            anomalies["ecart_volume"] = abs(total - lot[1])
+            enregistrer_controles(id_execution, total, anomalies, id_lot)
+            erreurs = [f"{nom}={n}" for nom, n in anomalies.items() if n]
+            if erreurs:
+                raise ValueError(f"Lot {id_lot} refusé : " + ", ".join(erreurs))
 
             # La requête SQL renvoie le nombre réellement inséré ou modifié.
-            curseur.execute(requete, {"id_lot": id_lot})
+            curseur.execute(requete, {"id_lot": id_lot, "origine": origine})
             nombre = curseur.fetchone()[0]
     return nombre
 
@@ -161,107 +155,70 @@ def enregistrer_controle_trajet(controle):
 
     return resultat
 
-#Gold
+
+def lire_activites_annuelles(annee, identifiants=None):
+    """Compter les activités en heure de Paris, y compris zéro pour les salariés du lot RH."""
+    with ouvrir_connexion() as connexion, connexion.cursor() as curseur:
+        if identifiants is None:
+            curseur.execute("SELECT id_salarie FROM silver.salaries")
+            identifiants = [ligne[0] for ligne in curseur.fetchall()]
+        curseur.execute("""
+            SELECT s.id, COUNT(a.id_activite), MIN((a.date_debut AT TIME ZONE 'Europe/Paris')::date)
+            FROM unnest(%(ids)s::integer[]) AS s(id)
+            LEFT JOIN silver.activites a ON a.id_salarie=s.id
+                AND a.date_debut >= (make_date(%(annee)s,1,1)::timestamp AT TIME ZONE 'Europe/Paris')
+                AND a.date_debut < (make_date(%(annee)s+1,1,1)::timestamp AT TIME ZONE 'Europe/Paris')
+            GROUP BY s.id ORDER BY s.id
+        """, {"annee": annee, "ids": identifiants})
+        return pd.DataFrame(curseur.fetchall(), columns=["id_salarie", "nombre_activites", "premiere_activite"])
 
 
-
-def charger_primes_sportives(df_primes):
-    """Charger les primes préparées dans gold.primes_sportives."""
-    if df_primes.empty:
-        return 0
-
-    # Convertir les NaN en None, enregistrés comme NULL dans PostgreSQL.
-    donnees = df_primes.astype(object).where(df_primes.notna(), None)
-
-    requete = """
-        INSERT INTO gold.primes_sportives (
-            id_salarie, salaire_brut, statut_controle, prime_sportive
-        ) VALUES (
-            %(id_salarie)s, %(salaire_brut)s,
-            %(statut_controle)s, %(prime_sportive)s
-        );
-    """
-
-    # Remplacer les données dans une seule transaction.
+def lire_sources_annuelles(annee):
+    """Retrouver les lots RH et sports utilisés pour l’année demandée."""
     with ouvrir_connexion() as connexion:
-        with connexion.cursor() as curseur:
-            curseur.execute("DELETE FROM gold.primes_sportives;")
-            curseur.executemany(requete, donnees.to_dict(orient="records"))
-            nombre = curseur.rowcount
+        ligne = connexion.execute(
+            "SELECT id_lot_rh, id_lot_sports FROM gold.sources_annuelles WHERE annee=%s", (annee,)
+        ).fetchone()
+    if ligne is None:
+        raise ValueError(f"Aucun lot de référence pour {annee}. Fournir les deux fichiers de cette année.")
+    return dict(zip(("rh", "sports"), ligne))
 
-    return nombre
 
-def lire_activites_annuelles(annee):
-    """Compter les activités de chaque salarié sur l'année choisie."""
-    with ouvrir_connexion() as connexion:
-        with connexion.cursor() as curseur:
+def lire_trajets_annuels(annee):
+    """Lire les justificatifs du bilan de cette année pour un recalcul historique."""
+    with ouvrir_connexion() as connexion, connexion.cursor(row_factory=dict_row) as curseur:
+        curseur.execute("""
+            SELECT id_salarie, empreinte_entree, statut_api, seuil_m, distance_m
+            FROM gold.primes_sportives WHERE annee=%s
+        """, (annee,))
+        return {ligne["id_salarie"]: ligne for ligne in curseur.fetchall()}
+
+
+def publier_bilan(bilan, annee, lots, notifier=False):
+    """Publier les deux avantages et leur provenance dans une même transaction."""
+    ids = bilan["id_salarie"].astype(int).tolist()
+    lignes = bilan.astype(object).where(bilan.notna(), None).to_dict(orient="records")
+    with ouvrir_connexion() as connexion, connexion.cursor() as curseur:
+        curseur.execute("""
+            INSERT INTO gold.sources_annuelles (annee, id_lot_rh, id_lot_sports)
+            VALUES (%s,%s,%s) ON CONFLICT (annee) DO UPDATE SET
+                id_lot_rh=EXCLUDED.id_lot_rh, id_lot_sports=EXCLUDED.id_lot_sports
+        """, (annee, lots["rh"], lots["sports"]))
+
+        # Retirer uniquement les salariés qui ont disparu du lot RH de cette année.
+        curseur.execute("DELETE FROM gold.jours_bien_etre WHERE annee=%s AND NOT (id_salarie=ANY(%s::int[]))", (annee, ids))
+        curseur.execute("DELETE FROM gold.primes_sportives WHERE annee=%s AND NOT (id_salarie=ANY(%s::int[]))", (annee, ids))
+        for fichier in ("upsert_primes.sql", "upsert_jours.sql"):
+            requete = (RACINE_PROJET / "requetes" / fichier).read_text(encoding="utf-8")
+            curseur.executemany(requete, lignes)
+
+        # Le message devient disponible seulement si Gold est validé.
+        if notifier:
             curseur.execute("""
-                SELECT
-                    s.id_salarie,
-                    COUNT(a.id_activite) AS nombre_activites
-                FROM silver.salaries AS s
-                LEFT JOIN silver.activites AS a
-                    ON a.id_salarie = s.id_salarie
-                    AND EXTRACT(
-                        YEAR FROM a.date_debut AT TIME ZONE 'Europe/Paris'
-                    ) = %(annee)s
-                GROUP BY s.id_salarie
-                ORDER BY s.id_salarie;
-            """, {"annee": annee})
-
-            lignes = curseur.fetchall()
-
-    return pd.DataFrame(
-        lignes, columns=["id_salarie", "nombre_activites"]
-    )
-
-def charger_jours_bien_etre(df_jours):
-    """Enregistrer les activités et les jours accordés par année."""
-    if df_jours.empty:
-        return 0
-
-    requete = """
-        INSERT INTO gold.jours_bien_etre (
-            id_salarie, annee, nombre_activites, jours_bien_etre
-        ) VALUES (
-            %(id_salarie)s, %(annee)s,
-            %(nombre_activites)s, %(jours_bien_etre)s
-        )
-        ON CONFLICT (id_salarie, annee) DO UPDATE SET
-            nombre_activites = EXCLUDED.nombre_activites,
-            jours_bien_etre = EXCLUDED.jours_bien_etre;
-    """
-
-    with ouvrir_connexion() as connexion:
-        with connexion.cursor() as curseur:
-            # Insérer les nouveaux résultats et actualiser les existants.
-            curseur.executemany(requete, df_jours.to_dict(orient="records"))
-            nombre = curseur.rowcount
-
-    return nombre
-
-
-def lire_activites_annuelles(annee):
-    """Compter les activités annuelles, y compris zéro pour les salariés sans activité."""
-    with ouvrir_connexion() as connexion:
-        with connexion.cursor() as curseur:
-            curseur.execute("""
-                SELECT
-                    s.id_salarie,
-                    COUNT(a.id_activite) AS nombre_activites
-                FROM silver.salaries AS s
-                LEFT JOIN silver.activites AS a
-                    ON a.id_salarie = s.id_salarie
-                    AND EXTRACT(
-                        YEAR FROM a.date_debut AT TIME ZONE 'Europe/Paris'
-                    ) = %(annee)s
-                GROUP BY s.id_salarie
-                ORDER BY s.id_salarie;
-            """, {"annee": annee})
-
-            lignes = curseur.fetchall()
-
-    return pd.DataFrame(
-        lignes, columns=["id_salarie", "nombre_activites"]
-    )
-
+                INSERT INTO public.slack_a_envoyer (id_activite, prenom, type, distance_m, date_debut, date_fin)
+                SELECT a.id_activite, s.prenom, a.type, a.distance_m, a.date_debut, a.date_fin
+                FROM silver.activites a JOIN silver.salaries s USING (id_salarie)
+                WHERE a.origine_activite IN ('streamlit', 'import')
+                  AND NOT EXISTS (SELECT 1 FROM public.slack_envoyes e WHERE e.id_activite=a.id_activite)
+                ON CONFLICT DO NOTHING
+            """)

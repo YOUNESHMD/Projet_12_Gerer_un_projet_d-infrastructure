@@ -59,7 +59,8 @@ services:
     build: .
     image: poc-sport-kestra:2.0.14
     restart: unless-stopped
-    user: "root"
+    # Le compte peut être changé après avoir adapté les droits des volumes.
+    user: "${KESTRA_USER:-root}"
     # Le mode local conserve les métadonnées et fichiers dans /app/data.
     working_dir: /app
     command: server local
@@ -76,7 +77,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Renseigner POSTGRES_PASSWORD dans .env}
       JAVA_OPTS: "-Xms256m -Xmx1536m -XX:ActiveProcessorCount=2"
       SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
-      GOOGLE_MAPS_API_KEY: ${GOOGLE_MAPS_API_KEY:?Renseigner GOOGLE_MAPS_API_KEY dans .env}
+      GOOGLE_MAPS_API_KEY: ${GOOGLE_MAPS_API_KEY:-}
     volumes:
       # Les scripts et sources sont lus ; les archives et déclarations sont partagées.
       - ./pipeline.py:/projet/pipeline.py:ro
